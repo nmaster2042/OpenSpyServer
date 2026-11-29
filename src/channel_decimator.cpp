@@ -1,6 +1,7 @@
 #include "channel_decimator.h"
 #include <cmath>
 #include <algorithm>
+#include <cstring>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -16,30 +17,38 @@ void ChannelDecimator::cleanup() {
         nco_crcf_destroy(nco_);
         nco_ = nullptr;
     }
-    for (auto& filt : halfbandFilters_) {
-        if (filt) resamp2_crcf_destroy(filt);
+    if (polyDecim_) {
+        firdecim_crcf_destroy(polyDecim_);
+        polyDecim_ = nullptr;
     }
-    halfbandFilters_.clear();
+    remainder_.clear();
 }
 
 void ChannelDecimator::configure(uint32_t stage, double freqOffsetHz, double sampleRate) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    stage = std::min<uint32_t>(stage, 12);
+    // Clamp stage to maximum 10 (2^10 = 1024x decimation)
+    stage = std::min<uint32_t>(stage, 10);
+    uint32_t factor = (stage > 0) ? (1u << stage) : 1u;
 
-    bool rebuildFilters = (stage != currentStage_) || (halfbandFilters_.size() != stage);
+    bool rebuildFilter = (stage != currentStage_) ||
+    (stage > 0 && polyDecim_ == nullptr);
+
     currentStage_ = stage;
+    decimationFactor_ = factor;
     currentOffsetHz_ = freqOffsetHz;
     currentSampleRate_ = sampleRate;
 
-    if (rebuildFilters) {
-        cleanup();
-        for (uint32_t i = 0; i < currentStage_; ++i) {
-            // Fast stages (m=3, 50 dB) for wideband decimation; sharp stages (m=5, 65 dB) for the final 2 stages
-            bool isFinalStage = (i + 2 >= currentStage_);
-            unsigned int m = isFinalStage ? 5 : 3;
-            float as = isFinalStage ? 65.0f : 50.0f;
-            halfbandFilters_.push_back(resamp2_crcf_create(m, 0.0f, as));
+    if (rebuildFilter) {
+        if (polyDecim_) {
+            firdecim_crcf_destroy(polyDecim_);
+            polyDecim_ = nullptr;
+        }
+        remainder_.clear();
+
+        if (decimationFactor_ > 1) {
+            // Polyphase FIR decimator: M = decimationFactor_, semi-length m = 4 (8*M taps), 60 dB stop-band
+            polyDecim_ = firdecim_crcf_create_kaiser(decimationFactor_, 4, 60.0f);
         }
     }
 
@@ -47,12 +56,7 @@ void ChannelDecimator::configure(uint32_t stage, double freqOffsetHz, double sam
         if (!nco_) {
             nco_ = nco_crcf_create(LIQUID_NCO);
         }
-        // Check if we can pre-decimate by 2 before NCO when offset fits well inside +/- Fs/4
-        double effectiveRate = currentSampleRate_;
-        if (currentStage_ >= 2 && std::abs(currentOffsetHz_) < (currentSampleRate_ * 0.20)) {
-            effectiveRate = currentSampleRate_ / 2.0;
-        }
-        float dphi = static_cast<float>(2.0 * M_PI * (currentOffsetHz_ / effectiveRate));
+        float dphi = static_cast<float>(2.0 * M_PI * (currentOffsetHz_ / currentSampleRate_));
         nco_crcf_set_frequency(nco_, dphi);
     } else if (nco_) {
         nco_crcf_destroy(nco_);
@@ -66,13 +70,14 @@ void ChannelDecimator::process(const std::complex<float>* inData, size_t numSamp
     outSamples.clear();
     if (!inData || numSamples == 0) return;
 
-    if (currentStage_ == 0 && !nco_) {
+    // Fast path: Full IQ (no decimation and no frequency offset)
+    if (decimationFactor_ == 1 && !nco_) {
         outSamples.assign(inData, inData + numSamples);
         return;
     }
 
-    // Fast path: frequency shift only (stage == 0)
-    if (currentStage_ == 0 && nco_) {
+    // Fast path: Frequency shift only (stage == 0)
+    if (decimationFactor_ == 1 && nco_) {
         outSamples.resize(numSamples);
         nco_crcf_mix_block_down(nco_,
                                 const_cast<liquid_float_complex*>(reinterpret_cast<const liquid_float_complex*>(inData)),
@@ -81,59 +86,40 @@ void ChannelDecimator::process(const std::complex<float>* inData, size_t numSamp
         return;
     }
 
-    bool preDecimateBeforeNCO = (nco_ != nullptr) &&
-    (currentStage_ >= 2) &&
-    (std::abs(currentOffsetHz_) < (currentSampleRate_ * 0.20));
+    // Step 1: Frequency shift (NCO) at full input rate into workBuffer_ (after any leftover samples)
+    size_t remSize = remainder_.size();
+    workBuffer_.resize(remSize + numSamples);
+    if (remSize > 0) {
+        std::memcpy(workBuffer_.data(), remainder_.data(), remSize * sizeof(std::complex<float>));
+    }
 
-    size_t currentLen = numSamples;
-    uint32_t startStage = 0;
-
-    if (preDecimateBeforeNCO) {
-        // Run stage 0 decimation first to halve the sample rate before running the NCO
-        size_t outLen = currentLen / 2;
-        if (outLen == 0) return;
-
-        scratchA_.resize(outLen);
-        const liquid_float_complex* inStage = reinterpret_cast<const liquid_float_complex*>(inData);
-        liquid_float_complex* outStage = reinterpret_cast<liquid_float_complex*>(scratchA_.data());
-
-        for (size_t i = 0; i < outLen; ++i) {
-            resamp2_crcf_decim_execute(halfbandFilters_[0], const_cast<liquid_float_complex*>(&inStage[i * 2]), &outStage[i]);
-        }
-
-        scratchB_.resize(outLen);
-        nco_crcf_mix_block_down(nco_,
-                                reinterpret_cast<liquid_float_complex*>(scratchA_.data()),
-                                reinterpret_cast<liquid_float_complex*>(scratchB_.data()),
-                                static_cast<unsigned int>(outLen));
-        currentLen = outLen;
-        startStage = 1;
-    } else if (nco_) {
-        scratchB_.resize(numSamples);
+    if (nco_) {
         nco_crcf_mix_block_down(nco_,
                                 const_cast<liquid_float_complex*>(reinterpret_cast<const liquid_float_complex*>(inData)),
-                                reinterpret_cast<liquid_float_complex*>(scratchB_.data()),
+                                reinterpret_cast<liquid_float_complex*>(workBuffer_.data() + remSize),
                                 static_cast<unsigned int>(numSamples));
     } else {
-        scratchB_.assign(inData, inData + numSamples);
+        std::memcpy(workBuffer_.data() + remSize, inData, numSamples * sizeof(std::complex<float>));
     }
 
-    // Run remaining 2:1 half-band decimation stages
-    for (uint32_t s = startStage; s < currentStage_; ++s) {
-        size_t outLen = currentLen / 2;
-        if (outLen == 0) break;
+    // Step 2: Block polyphase FIR decimation on exact multiples of decimationFactor_
+    size_t totalAvailable = workBuffer_.size();
+    size_t numOutBlocks = totalAvailable / decimationFactor_;
+    size_t consumed = numOutBlocks * decimationFactor_;
+    size_t leftover = totalAvailable - consumed;
 
-        scratchA_.resize(outLen);
-        liquid_float_complex* inStage = reinterpret_cast<liquid_float_complex*>(scratchB_.data());
-        liquid_float_complex* outStage = reinterpret_cast<liquid_float_complex*>(scratchA_.data());
-
-        for (size_t i = 0; i < outLen; ++i) {
-            resamp2_crcf_decim_execute(halfbandFilters_[s], &inStage[i * 2], &outStage[i]);
-        }
-
-        std::swap(scratchA_, scratchB_);
-        currentLen = outLen;
+    if (numOutBlocks > 0 && polyDecim_) {
+        outSamples.resize(numOutBlocks);
+        firdecim_crcf_execute_block(polyDecim_,
+                                    reinterpret_cast<liquid_float_complex*>(workBuffer_.data()),
+                                    static_cast<unsigned int>(numOutBlocks),
+                                    reinterpret_cast<liquid_float_complex*>(outSamples.data()));
     }
 
-    outSamples.assign(scratchB_.begin(), scratchB_.begin() + currentLen);
+    // Save any unaligned tail samples (< decimationFactor_) for the next block
+    if (leftover > 0) {
+        remainder_.assign(workBuffer_.begin() + consumed, workBuffer_.end());
+    } else {
+        remainder_.clear();
+    }
 }

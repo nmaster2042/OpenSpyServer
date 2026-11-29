@@ -5,7 +5,10 @@
 #include <memory>
 
 ServerManager::ServerManager(SDRDevice& sdr, bool allowControl)
-: sdr_(sdr), allowControl_(allowControl), fftProcessor_(2048, 15) {}
+: sdr_(sdr), allowControl_(allowControl), fftProcessor_(2048, 15) {
+    fftBins_.reserve(8192);
+    clientSnapshot_.reserve(32);
+}
 
 void ServerManager::addClient(asio::ip::tcp::socket socket) {
     auto session = std::make_shared<SpyServerSession>(std::move(socket), *this);
@@ -79,18 +82,16 @@ void ServerManager::updateStreamingState() {
 
     if (anyStreaming && !sdr_.isStreaming()) {
         sdr_.startStream([this](const std::complex<float>* data, size_t numSamples) {
-            std::vector<uint8_t> fftBins;
-            bool hasNewFFT = fftProcessor_.process(data, numSamples, fftBins);
+            bool hasNewFFT = fftProcessor_.process(data, numSamples, fftBins_);
 
-            std::vector<SpyServerSession*> snapshot;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                snapshot.assign(clients_.begin(), clients_.end());
+                clientSnapshot_.assign(clients_.begin(), clients_.end());
             }
 
-            for (auto* client : snapshot) {
+            for (auto* client : clientSnapshot_) {
                 if (hasNewFFT) {
-                    client->pushFFTData(fftBins);
+                    client->pushFFTData(fftBins_);
                 }
                 client->pushIQData(data, numSamples);
             }

@@ -33,7 +33,9 @@ private:
     SDRDevice& sdr_;
     bool allowControl_;
     FFTProcessor fftProcessor_;
+    std::vector<uint8_t> fftBins_;
     mutable std::mutex mutex_;
     std::set<SpyServerSession*> clients_;
+    std::vector<SpyServerSession*> clientSnapshot_;
     SpyServerSession* masterClient_ = nullptr;
 };
