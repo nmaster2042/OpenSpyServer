@@ -12,6 +12,7 @@
 #include "spyserver_protocol.h"
 #include "iq_converter.h"
 #include "channel_decimator.h"
+#include "fft_processor.h"
 
 class ServerManager;
 
@@ -25,7 +26,7 @@ public:
 
     void sendClientSync();
     void pushIQData(const std::complex<float>* data, size_t numSamples);
-    void pushFFTData(const std::vector<uint8_t>& fftBins);
+    void pushFFTData(const std::vector<uint8_t>& sharedFftBins);
 
 private:
     void enqueueMessage(uint32_t messageType, uint32_t streamType, const void* body, uint32_t bodySize, bool droppable);
@@ -35,11 +36,19 @@ private:
     void sendDeviceInfo();
     void handleCommand(uint32_t commandType, const std::vector<uint8_t>& body);
     void updateDecimator();
+    void updateFFTDecimator();
+    bool isUsingCustomFFT() const;
 
     asio::ip::tcp::socket socket_;
     ServerManager& manager_;
     IQConverter iqConverter_;
     ChannelDecimator decimator_;
+
+    // Per-session FFT decimator & processor for Free Tuning / zoomed waterfall
+    ChannelDecimator fftDecimator_;
+    FFTProcessor localFftProcessor_{1024, 15};
+    std::vector<std::complex<float>> fftDecimatedBuffer_;
+    std::vector<uint8_t> localFftBins_;
 
     // Reusable DSP/conversion buffers to avoid per-block heap allocations
     std::vector<std::complex<float>> decimatedBuffer_;
@@ -59,6 +68,9 @@ private:
     std::atomic<uint32_t> decimationStage_{0};
     std::atomic<double> iqCenterFreq_{0.0};
     std::atomic<float> digitalGainFactor_{1.0f};
+
+    std::atomic<uint32_t> fftDecimationStage_{0};
+    std::atomic<double> fftCenterFreq_{0.0};
 
     uint32_t statusSequenceNumber_ = 0;
     uint32_t iqSequenceNumber_ = 0;

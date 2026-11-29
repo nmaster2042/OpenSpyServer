@@ -7,9 +7,13 @@
 
 SpyServerSession::SpyServerSession(asio::ip::tcp::socket socket, ServerManager& manager)
 : socket_(std::move(socket)), manager_(manager) {
-    iqCenterFreq_ = manager_.getSDR().getFrequency();
+    double initFreq = manager_.getSDR().getFrequency();
+    iqCenterFreq_ = initFreq;
+    fftCenterFreq_ = initFreq;
     decimatedBuffer_.reserve(8192);
     iqOutBuffer_.reserve(65536);
+    fftDecimatedBuffer_.reserve(8192);
+    localFftBins_.reserve(8192);
 }
 
 SpyServerSession::~SpyServerSession() {
@@ -88,7 +92,6 @@ void SpyServerSession::enqueueMessage(uint32_t messageType, uint32_t streamType,
     std::lock_guard<std::mutex> lock(txMutex_);
 
     if (droppable && txQueue_.size() >= MAX_TX_QUEUE_PACKETS) {
-        // Drop oldest stream frame for this slow client without stalling USB/DSP or other clients
         return;
     }
 
@@ -159,14 +162,22 @@ void SpyServerSession::sendClientSync() {
         vfo = center;
         iqCenterFreq_ = vfo;
     }
+
+    double fftCenter = fftCenterFreq_.load();
+    if (fftCenter < minTune || fftCenter > maxTune) {
+        fftCenter = center;
+        fftCenterFreq_ = fftCenter;
+    }
+
     updateDecimator();
+    updateFFTDecimator();
 
     ClientSync sync{};
     sync.CanControl = canControl ? 1 : 0;
     sync.Gain = sdr.getCurrentGain();
     sync.DeviceCenterFrequency = static_cast<uint32_t>(center);
     sync.IQCenterFrequency = static_cast<uint32_t>(vfo);
-    sync.FFTCenterFrequency = static_cast<uint32_t>(center);
+    sync.FFTCenterFrequency = static_cast<uint32_t>(fftCenter);
     sync.MinimumIQCenterFrequency = static_cast<uint32_t>(minTune);
     sync.MaximumIQCenterFrequency = static_cast<uint32_t>(maxTune);
     sync.MinimumFFTCenterFrequency = static_cast<uint32_t>(minTune);
@@ -183,6 +194,22 @@ void SpyServerSession::updateDecimator() {
 
     double offsetHz = (stage > 0) ? (iqCenterFreq_.load() - hwCenter) : 0.0;
     decimator_.configure(stage, offsetHz, hwRate);
+}
+
+void SpyServerSession::updateFFTDecimator() {
+    auto& sdr = manager_.getSDR();
+    double hwCenter = sdr.getFrequency();
+    double hwRate = sdr.getSampleRate();
+    uint32_t stage = fftDecimationStage_.load();
+
+    double offsetHz = fftCenterFreq_.load() - hwCenter;
+    fftDecimator_.configure(stage, offsetHz, hwRate);
+}
+
+bool SpyServerSession::isUsingCustomFFT() const {
+    if (fftDecimationStage_.load() > 0) return true;
+    double hwCenter = manager_.getSDR().getFrequency();
+    return std::abs(fftCenterFreq_.load() - hwCenter) > 1.0;
 }
 
 void SpyServerSession::handleCommand(uint32_t commandType, const std::vector<uint8_t>& body) {
@@ -249,8 +276,11 @@ void SpyServerSession::handleCommand(uint32_t commandType, const std::vector<uin
                     sendClientSync();
                 } else if (manager_.hasControl(this)) {
                     sdr.setFrequency(reqFreq);
-                    iqCenterFreq_ = sdr.getFrequency();
+                    double newCenter = sdr.getFrequency();
+                    iqCenterFreq_ = newCenter;
+                    fftCenterFreq_ = newCenter;
                     updateDecimator();
+                    updateFFTDecimator();
                     manager_.broadcastSync();
                 } else {
                     sendClientSync();
@@ -260,7 +290,7 @@ void SpyServerSession::handleCommand(uint32_t commandType, const std::vector<uin
 
             case SPYSERVER_SETTING_IQ_DECIMATION:
                 decimationStage_ = value;
-                Logger::info("Protocol", "Client requested Decimation Stage: " + std::to_string(value));
+                Logger::info("Protocol", "Client requested IQ Decimation Stage: " + std::to_string(value));
                 updateDecimator();
                 sendClientSync();
                 break;
@@ -271,29 +301,61 @@ void SpyServerSession::handleCommand(uint32_t commandType, const std::vector<uin
                 break;
             }
 
-            case SPYSERVER_SETTING_FFT_FREQUENCY:
-                if (manager_.hasControl(this)) {
-                    double reqFreq = static_cast<double>(value);
-                    if (std::abs(reqFreq - sdr.getFrequency()) > 1.0) {
-                        sdr.setFrequency(reqFreq);
-                        iqCenterFreq_ = sdr.getFrequency();
-                        updateDecimator();
-                        manager_.broadcastSync();
+            case SPYSERVER_SETTING_FFT_FREQUENCY: {
+                double reqFreq = static_cast<double>(value);
+                double hwCenter = sdr.getFrequency();
+                double hwRate = sdr.getSampleRate();
+                double halfBw = hwRate / 2.0;
+                uint32_t fftStage = fftDecimationStage_.load();
+
+                double fftBw = hwRate / std::pow(2.0, fftStage);
+                double maxOffset = std::max(0.0, halfBw - (fftBw * 0.45));
+
+                if (std::abs(reqFreq - hwCenter) <= maxOffset) {
+                    fftCenterFreq_ = reqFreq;
+                    updateFFTDecimator();
+                    sendClientSync();
+                } else if (manager_.hasControl(this)) {
+                    sdr.setFrequency(reqFreq);
+                    double newCenter = sdr.getFrequency();
+                    fftCenterFreq_ = newCenter;
+                    if (std::abs(iqCenterFreq_.load() - newCenter) > (halfBw * 0.9)) {
+                        iqCenterFreq_ = newCenter;
                     }
+                    updateDecimator();
+                    updateFFTDecimator();
+                    manager_.broadcastSync();
+                } else {
+                    sendClientSync();
                 }
                 break;
+            }
 
-            case SPYSERVER_SETTING_FFT_DB_OFFSET:
-                manager_.setFFTOffset(static_cast<float>(static_cast<int32_t>(value)));
+            case SPYSERVER_SETTING_FFT_DECIMATION:
+                fftDecimationStage_ = value;
+                Logger::info("Protocol", "Client requested FFT Decimation Stage: " + std::to_string(value));
+                updateFFTDecimator();
+                sendClientSync();
                 break;
 
-            case SPYSERVER_SETTING_FFT_DB_RANGE:
-                manager_.setFFTRange(static_cast<float>(static_cast<int32_t>(value)));
+            case SPYSERVER_SETTING_FFT_DB_OFFSET: {
+                float offset = static_cast<float>(static_cast<int32_t>(value));
+                manager_.setFFTOffset(offset);
+                localFftProcessor_.setFFTOffset(offset);
                 break;
+            }
+
+            case SPYSERVER_SETTING_FFT_DB_RANGE: {
+                float range = static_cast<float>(static_cast<int32_t>(value));
+                manager_.setFFTRange(range);
+                localFftProcessor_.setFFTRange(range);
+                break;
+            }
 
             case SPYSERVER_SETTING_FFT_DISPLAY_PIXELS:
                 Logger::info("Protocol", "Client requested FFT pixels: " + std::to_string(value));
                 manager_.setFFTSize(value);
+                localFftProcessor_.setFFTSize(value);
                 sendClientSync();
                 break;
 
@@ -303,16 +365,32 @@ void SpyServerSession::handleCommand(uint32_t commandType, const std::vector<uin
     }
 }
 
-void SpyServerSession::pushFFTData(const std::vector<uint8_t>& fftBins) {
+void SpyServerSession::pushFFTData(const std::vector<uint8_t>& sharedFftBins) {
     if (!clientStreaming_ || !sessionActive_) return;
     if ((streamingMode_.load() & SPYSERVER_STREAM_TYPE_FFT) == 0) return;
 
-    enqueueMessage(SPYSERVER_MSG_TYPE_UINT8_FFT, SPYSERVER_STREAM_TYPE_FFT,
-                   fftBins.data(), static_cast<uint32_t>(fftBins.size()), true);
+    // Fast path: full span panoramic FFT already computed by ServerManager
+    if (!isUsingCustomFFT()) {
+        enqueueMessage(SPYSERVER_MSG_TYPE_UINT8_FFT, SPYSERVER_STREAM_TYPE_FFT,
+                       sharedFftBins.data(), static_cast<uint32_t>(sharedFftBins.size()), true);
+    }
 }
 
 void SpyServerSession::pushIQData(const std::complex<float>* data, size_t numSamples) {
     if (!clientStreaming_ || !sessionActive_) return;
+
+    // 1. Custom zoomed/shifted waterfall for Free Tuning if requested by client
+    if (((streamingMode_.load() & SPYSERVER_STREAM_TYPE_FFT) != 0) && isUsingCustomFFT()) {
+        fftDecimator_.process(data, numSamples, fftDecimatedBuffer_);
+        if (!fftDecimatedBuffer_.empty()) {
+            if (localFftProcessor_.process(fftDecimatedBuffer_.data(), fftDecimatedBuffer_.size(), localFftBins_)) {
+                enqueueMessage(SPYSERVER_MSG_TYPE_UINT8_FFT, SPYSERVER_STREAM_TYPE_FFT,
+                               localFftBins_.data(), static_cast<uint32_t>(localFftBins_.size()), true);
+            }
+        }
+    }
+
+    // 2. VFO IQ channel
     if ((streamingMode_.load() & SPYSERVER_STREAM_TYPE_IQ) == 0) return;
 
     decimator_.process(data, numSamples, decimatedBuffer_);
