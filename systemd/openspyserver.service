@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenSpyServer SDR Streaming Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+Group=plugdev
+SupplementaryGroups=dialout
+ExecStart=/usr/local/bin/openspyserver --no-timestamp -c /etc/openspyserver/openspyserver.conf
+Restart=always
+RestartSec=5
+
+# Realtime scheduling priority boost for smooth SDR USB streaming
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target

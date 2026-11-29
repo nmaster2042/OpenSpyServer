@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenSpyServer SDR Streaming Server (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+Group=plugdev
+SupplementaryGroups=dialout
+ExecStart=/usr/local/bin/openspyserver --no-timestamp -c /etc/openspyserver/%i.conf
+Restart=always
+RestartSec=5
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target
