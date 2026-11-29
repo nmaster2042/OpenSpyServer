@@ -1,19 +1,42 @@
 #include "device_prober.h"
+#include <SoapySDR/Device.hpp>
+#include <SoapySDR/Formats.hpp>
 #include <iostream>
-#include <vector>
+#include <iomanip>
+#include <sstream>
 #include <algorithm>
-#include <cctype>
-#include <cstdint>
-#include <SoapySDR/Types.hpp>
+#include <cmath>
+
+static std::string formatSampleRate(double rate) {
+    std::ostringstream oss;
+    if (rate >= 1e6) {
+        double msps = rate / 1e6;
+        if (std::abs(msps - std::round(msps)) < 1e-4) {
+            oss << static_cast<int>(std::round(msps)) << " MSPS";
+        } else {
+            oss << std::fixed << std::setprecision(3) << msps;
+            std::string s = oss.str();
+            s.erase(s.find_last_not_of('0') + 1, std::string::npos);
+            if (!s.empty() && s.back() == '.') s.pop_back();
+            return s + " MSPS";
+        }
+    } else if (rate >= 1e3) {
+        double ksps = rate / 1e3;
+        if (std::abs(ksps - std::round(ksps)) < 1e-4) {
+            oss << static_cast<int>(std::round(ksps)) << " kSPS";
+        } else {
+            oss << std::fixed << std::setprecision(2) << ksps << " kSPS";
+        }
+    } else {
+        oss << static_cast<int>(std::round(rate)) << " SPS";
+    }
+    return oss.str();
+}
 
 std::string DeviceProber::findBiasTeeKey(SoapySDR::Device* dev) {
     if (!dev) return "";
     for (const auto& info : dev->getSettingInfo()) {
-        std::string keyLower = info.key;
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-
-        if (keyLower.find("bias") != std::string::npos) {
+        if (info.key.find("bias") != std::string::npos || info.key.find("BIAS") != std::string::npos) {
             return info.key;
         }
     }
@@ -21,98 +44,97 @@ std::string DeviceProber::findBiasTeeKey(SoapySDR::Device* dev) {
 }
 
 void DeviceProber::listAllDevices() {
-    SoapySDR::KwargsList devices = SoapySDR::Device::enumerate();
-    if (devices.empty()) {
-        std::cout << "No SoapySDR devices found." << std::endl;
+    auto results = SoapySDR::Device::enumerate();
+    if (results.empty()) {
+        std::cout << "No SoapySDR devices found.\n";
         return;
     }
 
-    std::cout << "Found " << devices.size() << " SoapySDR device(s):\n" << std::endl;
-    const std::vector<std::string> priorityKeys = {"driver", "label", "product", "serial"};
+    std::cout << "Found " << results.size() << " SoapySDR device(s):\n\n";
 
-    for (size_t i = 0; i < devices.size(); ++i) {
+    for (size_t i = 0; i < results.size(); ++i) {
+        const auto& devArgs = results[i];
         std::cout << "  [" << i << "] ";
-        const auto& devMap = devices[i];
         bool first = true;
-
-        for (const auto& key : priorityKeys) {
-            auto it = devMap.find(key);
-            if (it != devMap.end() && !it->second.empty()) {
-                if (!first) std::cout << " | ";
-                std::cout << it->first << "=" << it->second;
-                first = false;
-            }
+        for (const auto& kv : devArgs) {
+            if (!first) std::cout << " | ";
+            std::cout << kv.first << "=" << kv.second;
+            first = false;
         }
-
-        for (const auto& pair : devMap) {
-            if (pair.first == "available") continue;
-            if (std::find(priorityKeys.begin(), priorityKeys.end(), pair.first) == priorityKeys.end()) {
-                if (!first) std::cout << " | ";
-                std::cout << pair.first << "=" << pair.second;
-                first = false;
-            }
-        }
-        std::cout << std::endl;
+        std::cout << "\n";
 
         try {
-            SoapySDR::Device* dev = SoapySDR::Device::make(devMap);
-            if (dev) {
+            SoapySDR::Device* sdr = SoapySDR::Device::make(devArgs);
+            if (!sdr) continue;
 
-                // 1. Antennas
-                auto antennas = dev->listAntennas(SOAPY_SDR_RX, 0);
-                std::cout << "      - Antennas : ";
-                if (antennas.empty()) {
-                    std::cout << "Default";
-                } else {
-                    for (size_t a = 0; a < antennas.size(); ++a) {
-                        std::cout << antennas[a] << (a + 1 < antennas.size() ? ", " : "");
-                    }
+            // Antennas
+            auto antennas = sdr->listAntennas(SOAPY_SDR_RX, 0);
+            std::cout << "      - Antennas : ";
+            if (antennas.empty()) {
+                std::cout << "Default";
+            } else {
+                for (size_t a = 0; a < antennas.size(); ++a) {
+                    if (a > 0) std::cout << ", ";
+                    std::cout << antennas[a];
                 }
-                std::cout << std::endl;
-
-                // 2. Bias-Tee
-                std::string biasKey = findBiasTeeKey(dev);
-                std::cout << "      - Bias-Tee : "
-                << (biasKey.empty() ? "Not supported" : "Supported (" + biasKey + ")")
-                << std::endl;
-
-                // 3. Hardware AGC & Gain Stages
-                bool hasAGC = dev->hasGainMode(SOAPY_SDR_RX, 0);
-                std::cout << "      - HW AGC   : " << (hasAGC ? "Supported" : "Not supported") << std::endl;
-
-                auto gains = dev->listGains(SOAPY_SDR_RX, 0);
-                if (!gains.empty()) {
-                    std::cout << "      - Gains    : ";
-                    for (size_t g = 0; g < gains.size(); ++g) {
-                        std::cout << gains[g] << (g + 1 < gains.size() ? ", " : "");
-                    }
-                    std::cout << std::endl;
-                }
-
-                std::cout << "      - Rates    : ";
-                auto rates = dev->listSampleRates(SOAPY_SDR_RX, 0);
-                if (!rates.empty()) {
-                    std::sort(rates.begin(), rates.end());
-                    for (size_t r = 0; r < rates.size(); ++r) {
-                        std::cout << (rates[r] / 1e6) << " MSPS (" << static_cast<uint64_t>(rates[r]) << ")";
-                        if (r + 1 < rates.size()) std::cout << ", ";
-                    }
-                } else {
-                    auto ranges = dev->getSampleRateRange(SOAPY_SDR_RX, 0);
-                    if (!ranges.empty()) {
-                        std::cout << (ranges.front().minimum() / 1e6) << " - "
-                        << (ranges.back().maximum() / 1e6) << " MSPS (continuous)";
-                    } else {
-                        std::cout << "Unknown";
-                    }
-                }
-                std::cout << std::endl;
-
-                SoapySDR::Device::unmake(dev);
             }
-        } catch (...) {
-            std::cout << "      - Status   : Busy or unable to probe capabilities" << std::endl;
+            std::cout << "\n";
+
+            // Bias-Tee
+            std::string biasKey = findBiasTeeKey(sdr);
+            std::cout << "      - Bias-Tee : "
+            << (biasKey.empty() ? "Not supported" : ("Supported (" + biasKey + ")")) << "\n";
+
+            // Hardware AGC
+            bool hasAgc = sdr->hasGainMode(SOAPY_SDR_RX, 0);
+            std::cout << "      - HW AGC   : " << (hasAgc ? "Supported" : "Not supported") << "\n";
+
+            // Gains
+            auto gains = sdr->listGains(SOAPY_SDR_RX, 0);
+            std::cout << "      - Gains    : ";
+            if (gains.empty()) {
+                std::cout << "None";
+            } else {
+                for (size_t g = 0; g < gains.size(); ++g) {
+                    if (g > 0) std::cout << ", ";
+                    std::cout << gains[g];
+                }
+            }
+            std::cout << "\n";
+
+            // Sample Rates (clean aligned grid, 5 columns per row)
+            auto rates = sdr->listSampleRates(SOAPY_SDR_RX, 0);
+            std::sort(rates.begin(), rates.end());
+            std::cout << "      - Rates    : ";
+            if (rates.empty()) {
+                std::cout << "Unknown\n";
+            } else {
+                if (rates.size() > 1) {
+                    std::cout << formatSampleRate(rates.front()) << " -> "
+                    << formatSampleRate(rates.back())
+                    << " (" << rates.size() << " values)\n";
+                } else {
+                    std::cout << formatSampleRate(rates.front()) << "\n";
+                }
+
+                if (rates.size() > 1) {
+                    const size_t cols = 5;
+                    for (size_t r = 0; r < rates.size(); ++r) {
+                        if (r % cols == 0) {
+                            std::cout << "                   ";
+                        }
+                        std::cout << std::left << std::setw(12) << formatSampleRate(rates[r]);
+                        if ((r + 1) % cols == 0 || r + 1 == rates.size()) {
+                            std::cout << "\n";
+                        }
+                    }
+                }
+            }
+
+            SoapySDR::Device::unmake(sdr);
+        } catch (const std::exception& e) {
+            std::cout << "      - Error probing device: " << e.what() << "\n";
         }
-        std::cout << std::endl;
+        std::cout << "\n";
     }
 }
